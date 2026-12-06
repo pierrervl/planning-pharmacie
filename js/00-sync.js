@@ -148,6 +148,13 @@ function collectStaffConges(state = STATE) {
   });
 }
 
+/* Envoi salarié : ses congés + ses suppressions (congés marqués deleted) */
+function collectStaffCongesPatch(state = STATE) {
+  const own = (t) => (typeof isTeamLeader === 'function' && isTeamLeader())
+    || (typeof canRequestCongesFor === 'function' && canRequestCongesFor(t.emp));
+  return collectStaffConges(state).concat(congesTombstonesAsRecords(state, own));
+}
+
 function collectStaffPendingRequests(state = STATE) {
   return (state.planningChangeRequests || []).filter(r => {
     if (r.status !== 'pending') return false;
@@ -162,6 +169,7 @@ function mergeCloudStateIntoLocal(cloudData, { staffMerge = false } = {}) {
   const localUi = { ...STATE.ui };
   const localStaffConges = staffMerge ? collectStaffConges() : [];
   const localStaffRequests = staffMerge ? collectStaffPendingRequests() : [];
+  const localTombstones = (STATE.congesDeleted || []).slice();
 
   suppressDirtyTracking = true;
   const cloudCopy = JSON.parse(JSON.stringify(cloudData));
@@ -186,6 +194,8 @@ function mergeCloudStateIntoLocal(cloudData, { staffMerge = false } = {}) {
   migrateState(STATE);
   /* L'UI (onglet actif, filtres locaux…) reste toujours celle du navigateur */
   STATE.ui = { ...buildDefaultState().ui, ...localUi };
+  /* Les suppressions faites sur ce poste et pas encore envoyées restent valables */
+  STATE.congesDeleted = mergeRecordsById(STATE.congesDeleted || [], localTombstones);
 
   if (staffMerge) {
     STATE.conges = mergeRecordsById(STATE.conges || [], localStaffConges);
@@ -241,12 +251,13 @@ function extractPersonalDataFromState(employeeName) {
 function mergeEmployeeSharedFromCloud(cloudData, state = STATE) {
   if (!cloudData || typeof cloudData !== 'object') return false;
   let changed = false;
-  if (Array.isArray(cloudData.conges)) {
-    const merged = mergeRecordsById(state.conges || [], cloudData.conges);
-    if (JSON.stringify(merged) !== JSON.stringify(state.conges || [])) {
-      state.conges = merged;
-      changed = true;
-    }
+  if (Array.isArray(cloudData.conges) || Array.isArray(cloudData.congesDeleted)) {
+    const before = JSON.stringify([state.conges || [], state.congesDeleted || []]);
+    state.congesDeleted = mergeRecordsById(state.congesDeleted || [], cloudData.congesDeleted || []);
+    state.conges = mergeRecordsById(state.conges || [], cloudData.conges || []);
+    /* Retire les congés supprimés (ici, par l'administrateur ailleurs ou par un salarié) */
+    normalizeCongesTombstones(state);
+    if (JSON.stringify([state.conges, state.congesDeleted]) !== before) changed = true;
   }
   if (Array.isArray(cloudData.planningChangeRequests)) {
     const merged = mergeRecordsById(
@@ -373,7 +384,7 @@ async function pushStaffSharedChangesViaProfile() {
     throw new Error('Votre compte n\'est pas lié à un salarié — impossible d\'envoyer vos demandes.');
   }
   const empName = getLinkedEmployeeName();
-  const congesPatch = collectStaffConges();
+  const congesPatch = collectStaffCongesPatch();
   const requestsPatch = collectStaffPendingRequests();
   if (!congesPatch.length && !requestsPatch.length) return false;
 
@@ -479,7 +490,7 @@ async function clearStaffSharedPatchFromProfile() {
 
 async function pushStaffSharedChangesToCloud() {
   if (!isStaff() || isAdmin()) return;
-  const congesPatch = collectStaffConges();
+  const congesPatch = collectStaffCongesPatch();
   const requestsPatch = collectStaffPendingRequests();
   if (!congesPatch.length && !requestsPatch.length) return;
 
