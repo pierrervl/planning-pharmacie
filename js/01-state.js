@@ -229,6 +229,9 @@ function buildDefaultState() {
     planningChangeRequests: [],
     /* congés : [{ id, emp, start, end, type, comment }]                */
     conges: [],
+    /* congés supprimés (pierres tombales) : [{ id, emp, at }] — empêchent un
+       congé supprimé de revenir lors d'une synchronisation cloud            */
+    congesDeleted: [],
     /* modes de congés : [{ id, label, themeId }] */
     congeTypeCatalog: [],
     /* fériés personnalisés ajoutés/retirés                              */
@@ -316,10 +319,64 @@ function loadState(pharmacyId) {
   return buildDefaultState();
 }
 
+/* Congés supprimés ------------------------------------------------------
+   Les synchronisations fusionnent les congés par identifiant : sans trace de
+   la suppression, la copie cloud (ou celle d'un autre poste) réintroduisait
+   aussitôt un congé supprimé. On garde donc une « pierre tombale » par congé
+   supprimé, partagée via le cloud. Un salarié l'envoie sous la forme d'un
+   congé marqué { deleted: true } (accepté tel quel par le serveur). */
+const CONGES_TOMBSTONE_KEEP_DAYS = 400;
+
+function normalizeCongesTombstones(state) {
+  if (!Array.isArray(state.conges)) state.conges = [];
+  const tombs = new Map();
+  for (const t of Array.isArray(state.congesDeleted) ? state.congesDeleted : []) {
+    if (t && t.id != null) tombs.set(String(t.id), t);
+  }
+  const active = [];
+  for (const c of state.conges) {
+    if (c && c.deleted) {
+      if (c.id != null && !tombs.has(String(c.id))) {
+        tombs.set(String(c.id), { id: c.id, emp: c.emp, at: c.deletedAt || new Date().toISOString() });
+      }
+    } else {
+      active.push(c);
+    }
+  }
+  const limit = Date.now() - CONGES_TOMBSTONE_KEEP_DAYS * 86400000;
+  for (const [id, t] of tombs) {
+    const at = Date.parse(t.at);
+    if (Number.isFinite(at) && at < limit) tombs.delete(id);
+  }
+  state.congesDeleted = Array.from(tombs.values());
+  state.conges = active.filter(c => !c || c.id == null || !tombs.has(String(c.id)));
+}
+
+/* Supprime des congés en gardant la trace de la suppression */
+function deleteConges(predicate, state = STATE) {
+  const at = new Date().toISOString();
+  if (!Array.isArray(state.congesDeleted)) state.congesDeleted = [];
+  const removed = (state.conges || []).filter(predicate);
+  for (const c of removed) {
+    if (c && c.id != null) state.congesDeleted.push({ id: c.id, emp: c.emp, at });
+  }
+  state.conges = (state.conges || []).filter(c => !predicate(c));
+  normalizeCongesTombstones(state);
+  return removed.length;
+}
+
+/* Congés supprimés de ce poste au format accepté par la synchro salarié */
+function congesTombstonesAsRecords(state = STATE, filter = () => true) {
+  return (state.congesDeleted || [])
+    .filter(t => t && t.id != null && filter(t))
+    .map(t => ({ id: t.id, emp: t.emp, deleted: true, deletedAt: t.at }));
+}
+
 /* Assure la compatibilité des anciennes sauvegardes --------------------- */
 function migrateState(state) {
   if (!state.planning) state.planning = {};
   if (!state.conges) state.conges = [];
+  normalizeCongesTombstones(state);
   if (!Array.isArray(state.reunions)) state.reunions = [];
   if (!state.feriesAdd) state.feriesAdd = [];
   if (!state.feriesRemove) state.feriesRemove = [];
@@ -582,7 +639,7 @@ function removeEmployee(name) {
     'contractDays', 'contractDescriptions', 'cdiWeeks', 'cdiDescriptions']) {
     if (STATE[key] && typeof STATE[key] === 'object') delete STATE[key][name];
   }
-  STATE.conges = (STATE.conges || []).filter(c => c.emp !== name);
+  deleteConges(c => c.emp === name);
   STATE.planningChangeRequests = (STATE.planningChangeRequests || []).filter(r => r.emp !== name);
   /* Réunions : retiré des participants ; une réunion qui n'a plus personne disparaît */
   STATE.reunions = (STATE.reunions || []).filter(r => {
@@ -608,7 +665,17 @@ function removeEmployee(name) {
 function restoreEmployeeSnapshot(snapshot) {
   if (!snapshot) return false;
   const ui = STATE.ui;
-  STATE = { ...JSON.parse(JSON.stringify(snapshot)), ui };
+  const restored = JSON.parse(JSON.stringify(snapshot));
+  /* Les congés restaurés reprennent vie sous un nouvel identifiant : la
+     suppression a pu être synchronisée entre-temps (pierre tombale cloud). */
+  const tombIds = new Set((STATE.congesDeleted || []).map(t => String(t.id)));
+  for (const c of restored.conges || []) {
+    if (c && c.id != null && tombIds.has(String(c.id))) {
+      c.id = 'cg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    }
+  }
+  restored.congesDeleted = STATE.congesDeleted || [];
+  STATE = { ...restored, ui };
   migrateState(STATE);
   for (const emp of STATE.employees) {
     if (!STATE.ui.filtersEmp.includes(emp)) STATE.ui.filtersEmp.push(emp);

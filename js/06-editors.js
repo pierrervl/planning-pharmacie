@@ -1306,7 +1306,7 @@ function renderCongesEditor(root) {
   root.querySelectorAll('.del').forEach(b => {
     b.onclick = () => {
       if (!confirm('Supprimer ce congé ?')) return;
-      STATE.conges = STATE.conges.filter(c => c.id !== b.dataset.id);
+      deleteConges(c => c.id === b.dataset.id);
       persistAndRender();
     };
   });
